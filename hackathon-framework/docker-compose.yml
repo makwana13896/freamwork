@@ -1,0 +1,86 @@
+# docker-compose.yml
+# =====================
+# Local-only stack, consistent with the event constraint: everything here
+# runs on this machine / your internal network. The ONLY things allowed to
+# reach outside are (a) the LLM gateway (GATEWAY_BASE_URL, an env var —
+# already https://genailab.tcs.in, TCS-internal) and (b) data sources you
+# deliberately point ingestion or a tool (e.g. Fetch/Playwright MCP) at.
+#
+# NOT included here: Langfuse. Standing it up correctly (Postgres +
+# ClickHouse + Redis + the Langfuse server itself, in current versions) is
+# a real multi-container stack whose exact shape depends on the Langfuse
+# version you use, and I can't verify version-specific compose syntax
+# without network access in this environment. Two options:
+#   1. Ask your branch SPOC if a Langfuse instance is ALREADY running
+#      inside the lab's network (the architecture diagram in the handbook
+#      shows one) — if so, just point LANGFUSE_HOST at it, no compose
+#      needed on your end.
+#   2. If you need to stand one up yourself: clone
+#      https://github.com/langfuse/langfuse and use ITS OWN docker-compose
+#      file directly (`docker compose up` from that repo) rather than a
+#      hand-rolled one here — that repo's compose file is the source of
+#      truth for what services/versions its current release actually
+#      needs. Point this stack's LANGFUSE_HOST at whatever port that
+#      compose file exposes (typically http://localhost:3000).
+#
+# Un-comment the `depends_on`/network wiring below if/once you have that
+# running and want to reference it from this file directly.
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env  # your real .env with the event's API key — never baked into the image itself (see .dockerignore)
+    volumes:
+      # Persisted so re-running the container doesn't re-embed everything —
+      # the resumable-ingestion manifest (rag/ingestion.py) relies on this.
+      - chroma_data:/app/chroma_index
+      # Mount your real data files from the host so you can drop new
+      # documents in without rebuilding the image.
+      - ./data/real:/app/data/real
+      - ./data/synthetic:/app/data/synthetic
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    # If you enable a stdio MCP server (Filesystem/Playwright) inside this
+    # container, uncomment and adjust: those launch child processes
+    # (npx/node) INSIDE the container, so Node needs to be present in the
+    # image — see the note in Dockerfile's runtime stage.
+    # networks:
+    #   - hackathon-net
+
+  # Optional local Redis for services/cache_service.py — genuinely optional,
+  # the app runs fine on its in-memory cache fallback with zero setup. Turn
+  # this on with `docker compose --profile cache up` if you want a shared/
+  # faster cache backend. Local-only by construction (this is Docker's
+  # default bridge network, not reachable from outside your machine) —
+  # never point REDIS_URL at a hosted cloud Redis instead of this.
+  redis:
+    image: redis:7-alpine
+    profiles: ["cache"]
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+networks:
+  default:
+    name: hackathon-local
+    # No external network configuration here — bridge (Docker's default)
+    # is local-only by design; the only outbound calls this stack makes
+    # are to GATEWAY_BASE_URL (the LLM gateway) and wherever you point
+    # RAG ingestion / an MCP tool for data, both explicitly allowed.
+
+volumes:
+  chroma_data:
